@@ -27,11 +27,9 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.Contextual
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromByteArray
@@ -41,36 +39,39 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encodeToByteArray
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
-import kotlinx.serialization.modules.SerializersModule
 import kotlinx.serialization.protobuf.ProtoBuf
 import logcat.LogPriority
-import mihon.core.metro.AppCoroutineScope
 import tachiyomi.core.common.storage.extension
 import tachiyomi.core.common.storage.nameWithoutExtension
+import tachiyomi.core.common.util.lang.launchIO
+import tachiyomi.core.common.util.lang.launchNonCancellable
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.storage.service.StorageManager
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.io.File
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 
 /**
  * Cache where we dump the downloads directory from the filesystem. This class is needed because
- * directory checking is expensive and it slows down the app. The cache is invalidated by the time
- * defined in [renewInterval] as we don't have any control over the filesystem and the user can
+ * directory checking is expensive, and it slows down the app. The cache is invalidated by the time
+ * defined in [RootDirectory.ttl] as we don't have any control over the filesystem and the user can
  * delete the folders at any time without the app noticing.
  */
 @Inject
 @SingleIn(AppScope::class)
 class DownloadCache(
-    @AppCoroutineScope private val scope: CoroutineScope,
     private val context: Context,
     private val provider: DownloadProvider,
     private val sourceManager: SourceManager,
     private val storageManager: StorageManager,
 ) {
+
+    private val scope = CoroutineScope(Dispatchers.IO)
 
     private val _changes: Channel<Unit> = Channel(Channel.UNLIMITED)
     val changes = _changes.receiveAsFlow()
@@ -81,14 +82,8 @@ class DownloadCache(
      * The interval after which this cache should be invalidated. 1 hour shouldn't cause major
      * issues, as the cache is only used for UI feedback.
      */
-    private val renewInterval = 1.hours.inWholeMilliseconds
 
-    /**
-     * The last time the cache was refreshed.
-     */
-    private var lastRenew = 0L
     private var renewalJob: Job? = null
-    private val initJob: Job
 
     private val _isInitializing = MutableStateFlow(false)
     val isInitializing = _isInitializing
@@ -98,38 +93,32 @@ class DownloadCache(
     private val diskCacheFile: AtomicFile
         get() = AtomicFile(File(context.cacheDir, "dl_index_cache_v3"))
 
-    private val protoBuf = ProtoBuf {
-        serializersModule = SerializersModule {
-            // Registered as non-null, but decodes an unresolvable uri to null so only that dir is dropped
-            @Suppress("UNCHECKED_CAST")
-            contextual(UniFile::class, UniFileAsStringSerializer(context) as KSerializer<UniFile>)
-        }
-    }
-
     private val rootDownloadsDirMutex = Mutex()
+    private var rootDownloadsDir = RootDirectory(storageManager.getDownloadsDirectory())
 
-    @Volatile
-    private var rootDownloadsDir = RootDirectory(null)
-
-    init {
-        // Attempt to read cache file
-        initJob = scope.launch(Dispatchers.IO) {
-            rootDownloadsDirMutex.withLock {
-                try {
-                    if (diskCacheFile.baseFile.exists()) {
-                        val diskCache = diskCacheFile.openRead().use {
-                            protoBuf.decodeFromByteArray<RootDirectory>(it.readBytes())
-                        }
-                        rootDownloadsDir = diskCache
-                        lastRenew = System.currentTimeMillis()
-                    }
-                } catch (e: Throwable) {
-                    logcat(LogPriority.ERROR, e) { "Failed to initialize from disk cache" }
-                    diskCacheFile.delete()
+    private val initJob: Job = scope.launchIO {
+        _isInitializing.emit(true)
+        rootDownloadsDirMutex.withLock {
+            try {
+                rootDownloadsDir = diskCacheFile.openRead().use {
+                    ProtoBuf.decodeFromByteArray<RootDirectory>(it.readBytes())
                 }
+            } catch (e: Throwable) {
+                logcat(LogPriority.ERROR, e) { "Failed to initialize from disk cache" }
+                diskCacheFile.delete()
             }
         }
+        if (rootDownloadsDir.isExpired()) {
+            renewCache(forceRenew = true)
+        } else {
+            scope.launchNonCancellable {
+                _changes.send(Unit)
+            }
+        }
+        _isInitializing.emit(false)
+    }
 
+    init {
         storageManager.changes
             .onEach { invalidateCache() }
             .launchIn(scope)
@@ -284,8 +273,11 @@ class DownloadCache(
         rootDownloadsDirMutex.withLock {
             val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
             val mangaDir = sourceDir.mangaDirs[provider.getMangaDirName(manga.title)] ?: return
-            mangaDir.chapterDirs -=
-                provider.getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url).toSet()
+            provider.getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url).forEach {
+                if (it in mangaDir.chapterDirs) {
+                    mangaDir.chapterDirs -= it
+                }
+            }
         }
 
         notifyChanges()
@@ -301,9 +293,13 @@ class DownloadCache(
         rootDownloadsDirMutex.withLock {
             val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
             val mangaDir = sourceDir.mangaDirs[provider.getMangaDirName(manga.title)] ?: return
-            mangaDir.chapterDirs -= chapters
-                .flatMap { provider.getValidChapterDirNames(it.name, it.scanlator, it.url) }
-                .toSet()
+            chapters.forEach { chapter ->
+                provider.getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url).forEach {
+                    if (it in mangaDir.chapterDirs) {
+                        mangaDir.chapterDirs -= it
+                    }
+                }
+            }
         }
 
         notifyChanges()
@@ -337,7 +333,7 @@ class DownloadCache(
         rootDownloadsDirMutex.withLock {
             val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
             val oldMangaDirName = provider.getMangaDirName(manga.title)
-            var oldChapterDirs: Set<String>? = null
+            var oldChapterDirs: MutableSet<String>? = null
             // Save the old name's cached chapter dirs
             if (sourceDir.mangaDirs.containsKey(oldMangaDirName)) {
                 oldChapterDirs = sourceDir.mangaDirs[oldMangaDirName]?.chapterDirs
@@ -370,26 +366,23 @@ class DownloadCache(
     }
 
     fun invalidateCache() {
-        lastRenew = 0L
+        initJob.cancel()
         renewalJob?.cancel()
-        renewCache(deleteDiskCache = true)
+        rootDownloadsDir.createdAt = 0L
+        renewCache(forceRenew = true)
     }
 
     /**
      * Renews the downloads cache.
      */
-    private fun renewCache(deleteDiskCache: Boolean = false) {
+    private fun renewCache(forceRenew: Boolean = false) {
         // Avoid renewing cache if in the process nor too often
-        if (lastRenew + renewInterval >= System.currentTimeMillis() || renewalJob?.isActive == true) {
+        if (!forceRenew && (!initJob.isCompleted || !rootDownloadsDir.isExpired() || renewalJob?.isActive == true) ) {
             return
         }
 
-        renewalJob = scope.launch(Dispatchers.IO) {
-            // The disk index is older than this scan and would replace it if read afterwards
-            initJob.join()
-            if (deleteDiskCache) diskCacheFile.delete()
-
-            if (lastRenew == 0L) {
+        renewalJob = scope.launchIO {
+            if (rootDownloadsDir.isExpired()) {
                 _isInitializing.emit(true)
             }
 
@@ -403,7 +396,7 @@ class DownloadCache(
             val sourceIdsByDirName = sources.groupBy({ provider.getSourceDirName(it).lowercase() }, { it.id })
 
             rootDownloadsDirMutex.withLock {
-                val updatedRootDir = RootDirectory(storageManager.getDownloadsDirectory())
+                val updatedRootDir = RootDirectory(storageManager.getDownloadsDirectory(), createdAt = System.currentTimeMillis())
 
                 updatedRootDir.sourceDirs = updatedRootDir.dir?.listFiles().orEmpty()
                     .filter { it.isDirectory && !it.name.isNullOrBlank() }
@@ -433,7 +426,7 @@ class DownloadCache(
                                         else -> null
                                     }
                                 }
-                                .toSet()
+                                .toMutableSet()
 
                             mangaDir.chapterDirs = chapterDirs
                         }
@@ -450,14 +443,14 @@ class DownloadCache(
                 if (exception != null && exception !is CancellationException) {
                     logcat(LogPriority.ERROR, exception) { "DownloadCache: failed to create cache" }
                 }
-                // A cancelled renewal (e.g. from invalidateCache) must not hold off the one replacing it
-                if (exception !is CancellationException) lastRenew = System.currentTimeMillis()
                 notifyChanges()
             }
         }
 
         // Mainly to notify the indexing notifier UI
-        notifyChanges()
+        scope.launchNonCancellable {
+            _changes.send(Unit)
+        }
     }
 
     private suspend fun getSources(): List<Source> {
@@ -465,20 +458,22 @@ class DownloadCache(
     }
 
     private fun notifyChanges() {
-        _changes.trySend(Unit)
+        scope.launchNonCancellable {
+            _changes.send(Unit)
+        }
         updateDiskCache()
     }
 
     private var updateDiskCacheJob: Job? = null
     private fun updateDiskCache() {
         updateDiskCacheJob?.cancel()
-        updateDiskCacheJob = scope.launch(Dispatchers.IO) {
+        updateDiskCacheJob = scope.launchIO {
             delay(1.seconds)
-            val bytes = rootDownloadsDirMutex.withLock {
-                protoBuf.encodeToByteArray(rootDownloadsDir)
-            }
             ensureActive()
             try {
+                val bytes = rootDownloadsDirMutex.withLock {
+                    ProtoBuf.encodeToByteArray(rootDownloadsDir)
+                }
                 diskCacheFile.writeBytes(bytes)
             } catch (e: Throwable) {
                 logcat(
@@ -496,20 +491,22 @@ class DownloadCache(
  */
 @Serializable
 private class RootDirectory(
-    @Contextual
+    @Serializable(with = UniFileAsStringSerializer::class)
     val dir: UniFile?,
-    @Volatile
     var sourceDirs: Map<Long, SourceDirectory> = mapOf(),
-)
+    var createdAt: Long = 0L,
+    val ttl: Long = 1.hours.inWholeMilliseconds
+) {
+    fun isExpired() = createdAt + ttl <= System.currentTimeMillis()
+}
 
 /**
  * Class to store the files under a source directory.
  */
 @Serializable
 private class SourceDirectory(
-    @Contextual
+    @Serializable(with = UniFileAsStringSerializer::class)
     val dir: UniFile?,
-    @Volatile
     var mangaDirs: Map<String, MangaDirectory> = mapOf(),
 )
 
@@ -518,22 +515,32 @@ private class SourceDirectory(
  */
 @Serializable
 private class MangaDirectory(
-    @Contextual
+    @Serializable(with = UniFileAsStringSerializer::class)
     val dir: UniFile?,
-    // Replaced rather than changed in place, so the lock-free lookups always read a consistent set
-    @Volatile
-    var chapterDirs: Set<String> = emptySet(),
+    var chapterDirs: MutableSet<String> = mutableSetOf(),
 )
 
-private class UniFileAsStringSerializer(private val context: Context) : KSerializer<UniFile?> {
+private object UniFileAsStringSerializer : KSerializer<UniFile?> {
     override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("UniFile", PrimitiveKind.STRING)
 
-    // Null fields are skipped by ProtoBuf before reaching this serializer
     override fun serialize(encoder: Encoder, value: UniFile?) {
-        encoder.encodeString(value!!.uri.toString())
+        if (value == null) {
+            encoder.encodeString("")
+        } else {
+            encoder.encodeString(value.uri.toString())
+        }
     }
 
     override fun deserialize(decoder: Decoder): UniFile? {
-        return UniFile.fromUri(context, decoder.decodeString().toUri())
+        val uriString = decoder.decodeString()
+        return if (uriString.isNotEmpty()) {
+            try {
+                UniFile.fromUri(Injekt.get<Context>(), uriString.toUri())
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
     }
 }
