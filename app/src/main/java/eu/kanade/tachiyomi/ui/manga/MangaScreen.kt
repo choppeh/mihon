@@ -298,6 +298,12 @@ fun MangaScreen(
         }
     }
 
+    LaunchedEffect(viewModel) {
+        viewModel.navigateBackEvent.collect {
+            navigator.pop()
+        }
+    }
+
     if (showScanlatorsDialog) {
         ScanlatorFilterDialog(
             availableScanlators = successState.availableScanlators,
